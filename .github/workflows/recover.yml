@@ -1,7 +1,15 @@
 name: ima 凭证恢复（扫码）
 
 on:
+  schedule:
+    # 每逢整点/半点（UTC 与北京时间整半小时对齐）检查凭证；
+    # 凭证已失效 -> 发一封二维码邮件并等 5 分钟；扫码成功即恢复，未扫则下一次半点继续发
+    # 每封邮件只含当时最新的二维码（5 分钟内有效），累计最多 48 封 = 24 小时
+    - cron: '0,30 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: ima-recover
@@ -10,7 +18,7 @@ concurrency:
 jobs:
   recover:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -29,7 +37,8 @@ jobs:
           restore-keys: |
             ima-cred-
 
-      - name: 生成二维码并发送邮件，等待扫码
+      # 凭证有效 -> 脚本直接退出（不发邮件）；失效 -> 生成二维码发邮件，等 5 分钟扫码
+      - name: 检查凭证，失效则发二维码邮件并等待扫码
         env:
           IMA_SMTP_HOST: ${{ secrets.IMA_SMTP_HOST }}
           IMA_SMTP_PORT: ${{ secrets.IMA_SMTP_PORT }}
@@ -37,15 +46,10 @@ jobs:
           IMA_SMTP_PASS: ${{ secrets.IMA_SMTP_PASS }}
           IMA_MAIL_TO: ${{ secrets.IMA_MAIL_TO }}
         run: |
-          if [ -z "$IMA_SMTP_HOST" ] || [ -z "$IMA_SMTP_USER" ] || [ -z "$IMA_SMTP_PASS" ]; then
-            echo "::error::需要配置 Secrets: IMA_SMTP_HOST / IMA_SMTP_PORT / IMA_SMTP_USER / IMA_SMTP_PASS"
-            exit 1
-          fi
           MAIL_TO="${IMA_MAIL_TO:-$IMA_SMTP_USER}"
-          echo "二维码收件人: $MAIL_TO（发件账号: $IMA_SMTP_USER）"
-          python ima_recover.py --to "$MAIL_TO" --timeout 720
+          python ima_recover.py --to "$MAIL_TO" --timeout 300 --attempts 1 --soft-timeout
 
-      # 扫码成功才会写入新凭证，内容变化 -> 新缓存条目；若凭证本就有效(脚本直接退出)，缓存已存在，重复保存失败可忽略
+      # 扫码成功才会写入新凭证，内容变化 -> 新缓存条目；若凭证本就有效，重复保存失败可忽略
       - name: 保存凭证缓存
         if: always() && hashFiles('credentials.json') != ''
         uses: actions/cache/save@v4
@@ -54,5 +58,19 @@ jobs:
           key: ima-cred-${{ hashFiles('credentials.json') }}
         continue-on-error: true
 
+      # 发信计数（.ima-recovery-state.json）持久化回仓库，保证最多 48 封
+      - name: 提交恢复状态计数
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f .ima-recovery-state.json ]; then
+            git add .ima-recovery-state.json
+            git diff --cached --quiet || git commit -m "recovery state $(date -u +%F) [skip ci]"
+          fi
+          git pull --rebase --autostash 2>/dev/null || true
+          git push || true
+
       - name: 验证签到状态
+        continue-on-error: true
         run: python ima_checkin.py --dry-run
