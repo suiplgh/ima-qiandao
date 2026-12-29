@@ -71,6 +71,8 @@ QR_FILE = HERE / "login_qr.png"
 ACCOUNT_TYPE_WX = 2
 QR_MAX_ATTEMPTS = 3
 QR_LIFETIME_SECONDS = 300
+STATE_FILE = HERE / ".ima-recovery-state.json"
+MAX_QR_MAILS = 48  # 最长连续发码 48 封（每半小时一封 = 24 小时）
 
 
 def http_get(url, timeout=30):
@@ -109,6 +111,20 @@ def try_refresh(cred):
     if data.get("code") == 0 and data.get("token"):
         return True, "refresh 成功, 凭证仍然有效"
     return False, "code=%s msg=%s" % (data.get("code"), data.get("msg"))
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as fp:
+        json.dump(state, fp, ensure_ascii=False)
 
 
 def gen_qr():
@@ -279,7 +295,15 @@ def main():
     parser.add_argument("--force", action="store_true", help="跳过'凭证还活着'检查, 强制重新扫码")
     parser.add_argument("--timeout", type=int, default=900, help="总轮询时限(秒), 默认 900")
     parser.add_argument("--guid", help="设备 GUID(默认沿用 credentials.json 中的值, 没有则自动生成)")
+    parser.add_argument("--attempts", type=int, default=QR_MAX_ATTEMPTS, help="本次运行最多发几轮二维码(默认 %d)" % QR_MAX_ATTEMPTS)
+    parser.add_argument("--soft-timeout", action="store_true", help="本轮未扫码超时不算失败(退出码 0), 供定时任务下一轮继续")
     args = parser.parse_args()
+
+    state = load_state()
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and state.get("sent"):
+        print("[提示] 手动触发, 重置已发送计数(原 %s 封)。" % state.get("sent"))
+        state = {"sent": 0}
+        save_state(state)
 
     if args.test_mail:
         target = args.to
@@ -306,6 +330,10 @@ def main():
         print("[1/4] 检查旧凭证...")
         alive, why = try_refresh(cred)
         if alive:
+            if state.get("sent"):
+                state = {"sent": 0}
+                save_state(state)
+                print("      凭证有效, 已发送计数重置为 0。")
             print("      %s —— 无需恢复, 直接退出。" % why)
             return 0
         print("      旧凭证已失效 (%s), 进入恢复流程。" % why)
@@ -313,10 +341,15 @@ def main():
         reason = "--force" if args.force else "无旧凭证"
         print("[1/4] 跳过存活检查(%s)。" % reason)
 
+    sent = int(state.get("sent") or 0)
+    if sent >= MAX_QR_MAILS:
+        print("[跳过] 已连续发送 %d 封二维码邮件仍未扫码, 停止自动发送(在 Actions 手动 Run workflow 可重置计数)。" % sent)
+        return 0
+
     print("[2/4] 生成扫码登录二维码...")
     deadline = time.time() + args.timeout
     code = None
-    for attempt in range(1, QR_MAX_ATTEMPTS + 1):
+    for attempt in range(1, max(1, args.attempts) + 1):
         try:
             qr_uuid, png, _page = gen_qr()
         except Exception as exc:
@@ -336,6 +369,11 @@ def main():
                     )
                 print("      [警告] %s" % exc)
                 print("      已跳过邮件，请手动打开 %s 扫码（脚本继续等待）" % QR_FILE.name)
+            else:
+                sent += 1
+                state = {"sent": sent}
+                save_state(state)
+                print("      已累计发送第 %d/%d 封二维码邮件。" % (sent, MAX_QR_MAILS))
         if args.dry_run:
             print("[dry-run] 已生成二维码, 不轮询。")
             return 0
@@ -347,6 +385,9 @@ def main():
             break
         print("      二维码已过期/未扫码, 自动换新的...")
     if not code:
+        if args.soft_timeout:
+            print("[提示] 本轮二维码已过期且未扫码, 等待下一轮自动补发(已发送 %d/%d 封)。" % (sent, MAX_QR_MAILS))
+            return 0
         sys.exit("[失败] 超时未完成扫码。请重新运行本脚本。")
 
     print("[4/4] 用 code 换取新凭证...")
@@ -370,6 +411,10 @@ def main():
     with open(CRED_FILE, "w", encoding="utf-8") as fp:
         json.dump(new_cred, fp, ensure_ascii=False, indent=2)
     print("      新凭证已写入 %s (旧文件备份为 %s)" % (CRED_FILE.name, backup.name))
+    if state.get("sent"):
+        state = {"sent": 0}
+        save_state(state)
+        print("      扫码成功, 已发送计数重置为 0。")
 
     alive, why = try_refresh(new_cred)
     if alive:
